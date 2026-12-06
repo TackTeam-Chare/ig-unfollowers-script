@@ -44,18 +44,24 @@ function getProfileCounts() {
 }
 
 async function autoScrollAndCollect(expectedCount = null) {
-    const dialog = document.querySelector('div[role="dialog"]');
+    // IG อาจทิ้ง <div role="dialog"> เก่าที่ปิดแล้วไว้ใน DOM ต้องเลือกอันที่เปิดแสดงอยู่จริงและอยู่บนสุด
+    const visibleDialogs = Array.from(document.querySelectorAll('div[role="dialog"]')).filter(d => {
+        const rect = d.getBoundingClientRect();
+        const style = window.getComputedStyle(d);
+        return rect.width > 0 && rect.height > 0 && style.display !== 'none' && style.visibility !== 'hidden';
+    });
+    const dialog = visibleDialogs[visibleDialogs.length - 1];
     if (!dialog) {
-        console.error('❌ ไม่พบหน้าต่างรายชื่อ กรุณาคลิกเปิดหน้าต่าง Followers หรือ Following ก่อนรัน');
+        console.error('❌ ไม่พบหน้าต่างรายชื่อที่เปิดอยู่ กรุณาคลิกเปิดหน้าต่าง Followers หรือ Following ก่อนรัน');
         return [];
     }
 
-    // ดึงยอดเป้าหมายจากหน้าโปรไฟล์มาเทียบอัตโนมัติ (รองรับทั้งอังกฤษและไทย)
+    // ดึงยอดเป้าหมายจาก aria-label ของ dialog ที่เปิดอยู่จริง + ตัวเลขหน้าโปรไฟล์
     if (expectedCount === null) {
         const counts = getProfileCounts();
-        const headerText = (dialog.innerText || '').slice(0, 120).toLowerCase();
-        if (headerText.includes('follower') || headerText.includes('ผู้ติดตาม')) expectedCount = counts.followers;
-        else if (headerText.includes('following') || headerText.includes('กำลังติดตาม')) expectedCount = counts.following;
+        const label = (dialog.getAttribute('aria-label') || dialog.querySelector('h2')?.textContent || '').toLowerCase();
+        if (label.includes('follower') || label.includes('ผู้ติดตาม')) expectedCount = counts.followers;
+        else if (label.includes('following') || label.includes('กำลังติดตาม')) expectedCount = counts.following;
     }
 
     const IGNORED = new Set(['explore', 'accounts', 'direct', 'reels', 'stories', 'p', 'reel', 'tv']);
@@ -73,15 +79,21 @@ async function autoScrollAndCollect(expectedCount = null) {
         }
     };
 
+    // หา scroll container ที่เลื่อนได้จริง (ทดสอบขยับ scrollTop ด้วย กันพลาดไปจับกล่อง height: auto)
     let scrollContainer = null;
     const firstLink = dialog.querySelector('a[role="link"][href^="/"]');
     if (firstLink) {
         let el = firstLink.parentElement;
         while (el && el !== dialog) {
             const style = window.getComputedStyle(el);
-            if (el.scrollHeight > el.clientHeight && ['auto', 'scroll', 'overlay'].includes(style.overflowY)) {
-                scrollContainer = el;
-                break;
+            if (el.scrollHeight > el.clientHeight + 5 && ['auto', 'scroll', 'overlay'].includes(style.overflowY)) {
+                const prev = el.scrollTop;
+                el.scrollTop = prev + 1;
+                if (el.scrollTop !== prev || el.scrollHeight > el.clientHeight + 20) {
+                    el.scrollTop = prev;
+                    scrollContainer = el;
+                    break;
+                }
             }
             el = el.parentElement;
         }
@@ -97,40 +109,42 @@ async function autoScrollAndCollect(expectedCount = null) {
     );
     const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-    console.log(`⏳ เริ่มเก็บรายชื่อ${expectedCount ? ` (เป้าหมาย ~${expectedCount} บัญชี)` : ''}... ห้ามปิดหน้าต่าง`);
+    const dialogTitle = dialog.getAttribute('aria-label') || 'List';
+    console.log(`⏳ [${dialogTitle}] เริ่มเก็บรายชื่อ${expectedCount ? ` (เป้าหมาย ~${expectedCount} บัญชี)` : ''}... ห้ามปิดหน้าต่าง`);
     collectVisible();
 
     let staleRounds = 0;
-    const maxStaleRounds = expectedCount ? 8 : 5;
+    const maxStaleRounds = expectedCount ? 7 : 4;
 
     while (true) {
         const beforeSize = collected.size;
         const prevScrollHeight = scrollContainer.scrollHeight;
 
         scrollContainer.scrollTop = scrollContainer.scrollHeight;
-        await sleep(1600 + Math.floor(Math.random() * 600));
+        await sleep(650 + Math.floor(Math.random() * 250));
         collectVisible();
 
-        // รอ spinner โหลดหน้าถัดไปให้เสร็จก่อนนับว่ารายชื่อหมดแล้ว
+        // รอ spinner โหลดหน้าถัดไป (เช็กถี่ทุก 350ms จะได้ไม่หน่วงเกินจำเป็น)
         let waitLoops = 0;
-        while (isLoading() && waitLoops < 10) {
-            await sleep(1500);
+        while (isLoading() && waitLoops < 20) {
+            await sleep(350);
             collectVisible();
+            if (collected.size > beforeSize) break;
             waitLoops++;
         }
 
         const gotNewData = collected.size > beforeSize || scrollContainer.scrollHeight > prevScrollHeight;
         if (gotNewData) {
             staleRounds = 0;
-            console.log(`📥 เก็บแล้ว ${collected.size}${expectedCount ? ` / ~${expectedCount}` : ''} บัญชี`);
+            console.log(`📥 [${dialogTitle}] เก็บแล้ว ${collected.size}${expectedCount ? ` / ~${expectedCount}` : ''} บัญชี`);
             if (expectedCount && collected.size >= expectedCount) break;
         } else {
             staleRounds++;
             // ขยับขึ้นแล้วเลื่อนลงใหม่เพื่อปลุก IntersectionObserver ของ IG
-            scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - 250);
-            await sleep(400);
+            scrollContainer.scrollTop = Math.max(0, scrollContainer.scrollTop - 300);
+            await sleep(250);
             scrollContainer.scrollTop = scrollContainer.scrollHeight;
-            await sleep(1200 + staleRounds * 400);
+            await sleep(700 + staleRounds * 300);
             collectVisible();
 
             if (collected.size > beforeSize) {
@@ -143,9 +157,9 @@ async function autoScrollAndCollect(expectedCount = null) {
 
     const result = Array.from(collected);
     if (expectedCount && result.length < expectedCount) {
-        console.warn(`⚠️ เก็บได้ ${result.length}/${expectedCount} บัญชี (ส่วนต่างมักเกิดจากบัญชีที่ถูกปิดชั่วคราว/ระงับ ซึ่ง IG ซ่อนจากรายชื่อ)`);
+        console.warn(`⚠️ [${dialogTitle}] เก็บได้ ${result.length}/${expectedCount} บัญชี (ส่วนต่างมักเกิดจากบัญชีที่ถูกปิดชั่วคราว/ระงับ ซึ่ง IG ซ่อนจากรายชื่อ)`);
     } else {
-        console.log(`✅ เก็บรายชื่อครบ: ${result.length} บัญชี`);
+        console.log(`✅ [${dialogTitle}] เก็บรายชื่อครบ: ${result.length} บัญชี`);
     }
     return result;
 }
