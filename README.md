@@ -65,12 +65,23 @@ async function autoScrollAndCollect(expectedCount = null) {
     }
 
     const IGNORED = new Set(['explore', 'accounts', 'direct', 'reels', 'stories', 'p', 'reel', 'tv']);
+    const VALID_ACTIONS = new Set(['remove', 'following', 'follow', 'requested', 'ลบ', 'กำลังติดตาม', 'ติดตาม', 'ส่งคำขอแล้ว']);
     const collected = new Set();
 
-    // สะสมลง Set เดิมตลอด เพราะ IG ใช้ virtualized list ที่ถอดแถวบนออกจาก DOM เมื่อเลื่อนลึก ๆ
+    // เก็บเฉพาะแถวบัญชีจริง (ต้องมีปุ่ม Remove/Following/Follow และหยุดก่อนหัวข้อ Suggested)
     const collectVisible = () => {
-        const links = dialog.querySelectorAll('a[role="link"][href^="/"]');
-        for (const link of links) {
+        const listWrapper = scrollContainer.querySelector('div[style*="flex-direction: column"]') || scrollContainer;
+        const rows = listWrapper.children;
+        for (const row of rows) {
+            const rowText = (row.innerText || '').toLowerCase();
+            if (rowText.includes('suggested for you') || rowText.includes('แนะนำสำหรับคุณ')) break;
+
+            const actionBtn = row.querySelector('button, [role="button"][tabindex="0"]:not([aria-disabled="true"])');
+            const btnText = (actionBtn?.innerText || actionBtn?.textContent || '').trim().toLowerCase();
+            if (btnText && !VALID_ACTIONS.has(btnText)) continue;
+
+            const link = row.querySelector('a[role="link"][href^="/"]');
+            if (!link) continue;
             const path = (link.getAttribute('href') || '').split('?')[0];
             const m = path.match(/^\/([A-Za-z0-9._]{1,30})\/?$/);
             if (!m) continue;
@@ -111,33 +122,48 @@ async function autoScrollAndCollect(expectedCount = null) {
 
     const dialogTitle = dialog.getAttribute('aria-label') || 'List';
     console.log(`⏳ [${dialogTitle}] เริ่มเก็บรายชื่อ${expectedCount ? ` (เป้าหมาย ~${expectedCount} บัญชี)` : ''}... ห้ามปิดหน้าต่าง`);
+    scrollContainer.scrollTop = 0;
+    await sleep(300);
     collectVisible();
 
     let staleRounds = 0;
-    const maxStaleRounds = expectedCount ? 7 : 4;
+    const maxStaleRounds = 6;
+    let lastLogged = 0;
 
     while (true) {
         const beforeSize = collected.size;
         const prevScrollHeight = scrollContainer.scrollHeight;
+        const step = Math.max(250, Math.floor(scrollContainer.clientHeight * 0.75));
+        const atBottom = scrollContainer.scrollTop + scrollContainer.clientHeight >= scrollContainer.scrollHeight - 10;
 
-        scrollContainer.scrollTop = scrollContainer.scrollHeight;
-        await sleep(650 + Math.floor(Math.random() * 250));
-        collectVisible();
-
-        // รอ spinner โหลดหน้าถัดไป (เช็กถี่ทุก 350ms จะได้ไม่หน่วงเกินจำเป็น)
-        let waitLoops = 0;
-        while (isLoading() && waitLoops < 20) {
-            await sleep(350);
+        // เลื่อนทีละช่วง (75% ของหน้าจอ) เพื่อไม่ให้ Virtualized List ข้ามแถวตรงกลาง
+        if (!atBottom) {
+            scrollContainer.scrollTop = Math.min(scrollContainer.scrollHeight, scrollContainer.scrollTop + step);
+            await sleep(280);
             collectVisible();
-            if (collected.size > beforeSize) break;
-            waitLoops++;
+        } else {
+            // ถึงก้นกล่องแล้ว รอ API โหลดหน้าถัดไป
+            scrollContainer.scrollTop = scrollContainer.scrollHeight;
+            await sleep(600);
+            collectVisible();
+
+            let waitLoops = 0;
+            while (isLoading() && waitLoops < 20) {
+                await sleep(350);
+                collectVisible();
+                if (scrollContainer.scrollHeight > prevScrollHeight) break;
+                waitLoops++;
+            }
         }
 
-        const gotNewData = collected.size > beforeSize || scrollContainer.scrollHeight > prevScrollHeight;
-        if (gotNewData) {
-            staleRounds = 0;
+        const progressed = collected.size > beforeSize || scrollContainer.scrollHeight > prevScrollHeight || !atBottom;
+        if (collected.size - lastLogged >= 50) {
+            lastLogged = collected.size;
             console.log(`📥 [${dialogTitle}] เก็บแล้ว ${collected.size}${expectedCount ? ` / ~${expectedCount}` : ''} บัญชี`);
-            if (expectedCount && collected.size >= expectedCount) break;
+        }
+
+        if (progressed) {
+            staleRounds = 0;
         } else {
             staleRounds++;
             // ขยับขึ้นแล้วเลื่อนลงใหม่เพื่อปลุก IntersectionObserver ของ IG
@@ -147,7 +173,7 @@ async function autoScrollAndCollect(expectedCount = null) {
             await sleep(700 + staleRounds * 300);
             collectVisible();
 
-            if (collected.size > beforeSize) {
+            if (collected.size > beforeSize || scrollContainer.scrollHeight > prevScrollHeight) {
                 staleRounds = 0;
                 continue;
             }
